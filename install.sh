@@ -554,7 +554,41 @@ elif grep -q "^#Banner" /etc/ssh/sshd_config 2>/dev/null; then
 else
     echo "Banner /etc/issue.net" >> /etc/ssh/sshd_config
 fi
-systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null
+
+# Konfigurasi Port OpenSSH ke 18782 (keamanan dari brute-force port 22)
+SSH_PORT=18782
+if [ -f /etc/ssh/sshd_config ]; then
+    sed -i -E '/^[[:space:]]*#?[[:space:]]*Port[[:space:]]+/Id' /etc/ssh/sshd_config
+    sed -i "1i Port ${SSH_PORT}" /etc/ssh/sshd_config
+fi
+
+# Support systemd socket activation di Ubuntu 22.04 / 24.04 (ssh.socket)
+if systemctl list-unit-files ssh.socket 2>/dev/null | grep -q 'ssh.socket'; then
+    mkdir -p /etc/systemd/system/ssh.socket.d
+    cat > /etc/systemd/system/ssh.socket.d/override.conf << EOF
+[Socket]
+ListenStream=
+ListenStream=${SSH_PORT}
+EOF
+fi
+
+# Pastikan port baru terbuka di UFW jika UFW sudah aktif (mencegah lockout)
+ufw allow ${SSH_PORT}/tcp >/dev/null 2>&1 || true
+
+if sshd -t 2>/dev/null; then
+    systemctl daemon-reload
+    if systemctl is-enabled --quiet ssh.socket 2>/dev/null || systemctl is-active --quiet ssh.socket 2>/dev/null; then
+        systemctl restart ssh.socket 2>/dev/null || true
+    fi
+    systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null
+else
+    echo -e "\e[33m[WARNING]\e[0m Validasi sshd -t gagal; restart SSH dilewati untuk mencegah lockout."
+fi
+
+# Pastikan /bin/false terdaftar di /etc/shells agar Dropbear menerima akun SSH
+if [ -f /etc/shells ] && ! grep -qx '/bin/false' /etc/shells; then
+    echo '/bin/false' >> /etc/shells
+fi
 
 cat > /etc/default/dropbear << 'EOF'
 NO_START=0
@@ -570,27 +604,63 @@ systemctl enable dropbear
 
 
 cat > /usr/local/bin/ssh-ws.py << 'EOF'
-import socket, threading, sys
-def handle_client(client_socket):
+import re, socket, threading, sys
+
+def get_ssh_port():
     try:
-        req = client_socket.recv(4096).decode('utf-8')
-        if not req: return
-        response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
-        client_socket.send(response.encode())
+        with open('/etc/ssh/sshd_config', 'r') as f:
+            for line in f:
+                m = re.match(r'^\s*Port\s+(\d+)', line, re.IGNORECASE)
+                if m:
+                    return int(m.group(1))
+    except Exception:
+        pass
+    return 18782
+
+SSH_PORT = get_ssh_port()
+
+def handle_client(client_socket):
+    ssh_socket = None
+    try:
+        req = client_socket.recv(4096).decode('utf-8', errors='ignore')
+        if not req:
+            client_socket.close()
+            return
         ssh_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        ssh_socket.connect(('127.0.0.1', 22))
+        ssh_socket.connect(('127.0.0.1', SSH_PORT))
+        response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        client_socket.sendall(response.encode())
         def forward(src, dst):
             try:
                 while True:
                     data = src.recv(4096)
-                    if not data: break
-                    dst.send(data)
-            except: pass
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except Exception:
+                pass
             finally:
-                src.close(); dst.close()
-        threading.Thread(target=forward, args=(client_socket, ssh_socket)).start()
-        threading.Thread(target=forward, args=(ssh_socket, client_socket)).start()
-    except: client_socket.close()
+                try:
+                    src.close()
+                except Exception:
+                    pass
+                try:
+                    dst.close()
+                except Exception:
+                    pass
+        threading.Thread(target=forward, args=(client_socket, ssh_socket), daemon=True).start()
+        threading.Thread(target=forward, args=(ssh_socket, client_socket), daemon=True).start()
+    except Exception:
+        if ssh_socket:
+            try:
+                ssh_socket.close()
+            except Exception:
+                pass
+        try:
+            client_socket.close()
+        except Exception:
+            pass
+
 def main():
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -598,8 +668,10 @@ def main():
     server.listen(100)
     while True:
         client, addr = server.accept()
-        threading.Thread(target=handle_client, args=(client,)).start()
-if __name__ == '__main__': main()
+        threading.Thread(target=handle_client, args=(client,), daemon=True).start()
+
+if __name__ == '__main__':
+    main()
 EOF
 cat > /etc/systemd/system/ssh-ws.service << EOF
 [Unit]
@@ -847,7 +919,8 @@ systemctl disable srpcom-bot >/dev/null 2>&1
 
 
 echo -e "\n[9/12] Mengonfigurasi Firewall (UFW & Iptables NAT L2TP/OVPN)..."
-ufw allow 22/tcp
+ufw allow 18782/tcp
+ufw delete allow 22/tcp >/dev/null 2>&1 || true
 ufw allow 80/tcp
 ufw allow 109/tcp
 ufw allow 143/tcp
@@ -1126,6 +1199,7 @@ echo "======================================================"
 echo "Protokol: VMESS, VLESS, TROJAN, L2TP, SSH, OVPN, UDPGW"
 echo "Optimasi: TCP BBR & Swap RAM 2GB Aktif!"
 echo "Default Domain: $DOMAIN"
+echo "Port OpenSSH  : 18782"
 echo "Bug/SNI Tambahan: Bisa diatur di Menu -> 5 -> 10"
 echo "------------------------------------------------------"
 echo -e "\e[36m[ AKSES SISTEM ]\e[0m"
